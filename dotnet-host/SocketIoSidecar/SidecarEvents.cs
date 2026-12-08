@@ -4,26 +4,26 @@ namespace SkyAgent.SocketIoSidecar;
 
 public sealed class ClientConnectedEventArgs : EventArgs
 {
-    public required string SocketId { get; init; }
-    public required string Namespace { get; init; }
+    public string SocketId { get; init; } = string.Empty;
+    public string Namespace { get; init; } = string.Empty;
     public JsonElement? Handshake { get; init; }
 }
 
 public sealed class ClientDisconnectedEventArgs : EventArgs
 {
-    public required string SocketId { get; init; }
-    public required string Namespace { get; init; }
+    public string SocketId { get; init; } = string.Empty;
+    public string Namespace { get; init; } = string.Empty;
     public string? Reason { get; init; }
 }
 
 public sealed class ClientEventArgs : EventArgs
 {
-    public required string SocketId { get; init; }
-    public required string Namespace { get; init; }
-    public required string EventName { get; init; }
+    public string SocketId { get; init; } = string.Empty;
+    public string Namespace { get; init; } = string.Empty;
+    public string EventName { get; init; } = string.Empty;
 
     /// <summary>Raw args array the client emitted, as JSON — typically one payload object.</summary>
-    public required JsonElement Data { get; init; }
+    public JsonElement Data { get; init; }
 
     /// <summary>
     /// Set when the client emitted with an ack callback. Call
@@ -36,11 +36,11 @@ public sealed class ClientEventArgs : EventArgs
 public sealed class SidecarErrorEventArgs : EventArgs
 {
     public string? SocketId { get; init; }
-    public required string Message { get; init; }
+    public string Message { get; init; } = string.Empty;
 }
 
 public sealed class SidecarProcessEventArgs : EventArgs
 {
-    public required int RestartAttempt { get; init; }
+    public int RestartAttempt { get; init; }
     public Exception? Cause { get; init; }
 }

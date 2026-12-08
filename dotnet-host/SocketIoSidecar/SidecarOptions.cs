@@ -8,8 +8,8 @@ public sealed class SidecarOptions
     /// <summary>Path to the node executable. Defaults to "node" (resolved via PATH).</summary>
     public string NodeExecutable { get; init; } = "node";
 
-    /// <summary>Absolute path to server.js.</summary>
-    public required string ServerScriptPath { get; init; }
+    /// <summary>Absolute path to server.js. Must be set by the caller.</summary>
+    public string ServerScriptPath { get; init; } = string.Empty;
 
     /// <summary>Working directory for the node process (so it finds node_modules).</summary>
     public string? WorkingDirectory { get; init; }
@@ -36,4 +36,12 @@ public sealed class SidecarOptions
         TimeSpan.FromSeconds(10),
         TimeSpan.FromSeconds(30),
     };
+
+    /// <summary>
+    /// Max outbound commands held in memory while the control channel is down
+    /// (e.g. sidecar restarting). Once full, the newest command is rejected
+    /// with <see cref="SidecarQueueFullException"/> instead of silently
+    /// dropping whatever was already queued.
+    /// </summary>
+    public int MaxQueuedCommands { get; init; } = 1000;
 }

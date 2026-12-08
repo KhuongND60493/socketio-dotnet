@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -24,6 +25,24 @@ public sealed class SocketIoSidecarHost : IAsyncDisposable
     private Task? _supervisorTask;
     private volatile bool _stopRequested;
 
+    // Windows-only: a job object every spawned node process gets assigned
+    // to, configured to auto-kill its members the moment this handle is
+    // closed — including when this .NET process itself dies unexpectedly
+    // (crash, Task Manager "End Task"), since Windows closes all of a
+    // process's handles on exit. Without this, an abnormally-terminated
+    // host leaves node.exe running as an orphan, still holding the control
+    // port, so the next launch fails with EADDRINUSE.
+    private readonly IntPtr _jobHandle;
+
+    // Outbound commands accepted while the control channel is down (sidecar
+    // restarting), flushed in order once it reconnects.
+    private readonly OutboundQueue _outboundQueue;
+
+    // socketId -> namespace, for clients the sidecar told us are connected.
+    // Used to fire synthetic ClientDisconnected events if the sidecar dies
+    // without ever telling us those clients disconnected.
+    private readonly ConcurrentDictionary<string, string> _knownClients = new();
+
     public event EventHandler<ClientConnectedEventArgs>? ClientConnected;
     public event EventHandler<ClientDisconnectedEventArgs>? ClientDisconnected;
     public event EventHandler<ClientEventArgs>? ClientEvent;
@@ -34,6 +53,14 @@ public sealed class SocketIoSidecarHost : IAsyncDisposable
     {
         _options = options;
         _log = log ?? (_ => { });
+        _outboundQueue = new OutboundQueue(options.MaxQueuedCommands);
+
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            _jobHandle = Win32JobObject.CreateKillOnCloseJob();
+            if (_jobHandle == IntPtr.Zero)
+                _log("[sidecar] warning: could not create job object — an abnormally-terminated host may leave node.exe orphaned.");
+        }
     }
 
     /// <summary>Starts the sidecar and the supervisor loop that keeps it alive.</summary>
@@ -115,6 +142,10 @@ public sealed class SocketIoSidecarHost : IAsyncDisposable
         if (!process.Start())
             throw new InvalidOperationException("Failed to start sidecar process.");
         _process = process;
+
+        if (_jobHandle != IntPtr.Zero && !Win32JobObject.TryAssign(_jobHandle, process))
+            _log("[sidecar] warning: failed to assign node process to job object — orphan risk on abnormal host exit.");
+
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
 
@@ -132,6 +163,7 @@ public sealed class SocketIoSidecarHost : IAsyncDisposable
 
         using var controlClient = await ConnectControlChannelAsync(ct).ConfigureAwait(false);
         _controlClient = controlClient;
+        await FlushQueueAsync(controlClient, ct).ConfigureAwait(false);
 
         var readLoop = RunControlReadLoopAsync(controlClient, ct);
 
@@ -146,6 +178,7 @@ public sealed class SocketIoSidecarHost : IAsyncDisposable
             TryKill(process);
         }
 
+        FireSyntheticDisconnectsAndClear();
         _process = null;
         _controlClient = null;
     }
@@ -179,7 +212,7 @@ public sealed class SocketIoSidecarHost : IAsyncDisposable
         {
             while (!ct.IsCancellationRequested)
             {
-                var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                var line = await reader.ReadLineAsync().ConfigureAwait(false);
                 if (line is null) break; // remote closed
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 DispatchControlLine(line);
@@ -208,22 +241,31 @@ public sealed class SocketIoSidecarHost : IAsyncDisposable
             switch (type)
             {
                 case "connect":
+                {
+                    var socketId = root.GetProperty("socketId").GetString()!;
+                    var ns = root.GetProperty("namespace").GetString()!;
+                    _knownClients[socketId] = ns;
                     ClientConnected?.Invoke(this, new ClientConnectedEventArgs
                     {
-                        SocketId = root.GetProperty("socketId").GetString()!,
-                        Namespace = root.GetProperty("namespace").GetString()!,
+                        SocketId = socketId,
+                        Namespace = ns,
                         Handshake = root.TryGetProperty("handshake", out var hs) ? hs.Clone() : null,
                     });
                     break;
+                }
 
                 case "disconnect":
+                {
+                    var socketId = root.GetProperty("socketId").GetString()!;
+                    _knownClients.TryRemove(socketId, out _);
                     ClientDisconnected?.Invoke(this, new ClientDisconnectedEventArgs
                     {
-                        SocketId = root.GetProperty("socketId").GetString()!,
+                        SocketId = socketId,
                         Namespace = root.GetProperty("namespace").GetString()!,
                         Reason = root.TryGetProperty("reason", out var r) ? r.GetString() : null,
                     });
                     break;
+                }
 
                 case "event":
                     ClientEvent?.Invoke(this, new ClientEventArgs
@@ -279,10 +321,27 @@ public sealed class SocketIoSidecarHost : IAsyncDisposable
     public Task DisconnectClientAsync(string socketId, bool close = true, CancellationToken ct = default) =>
         SendAsync(new { type = "disconnect", socketId, close }, ct);
 
+    /// <summary>
+    /// Sends immediately if the control channel is up; otherwise queues the
+    /// command (bounded by <see cref="SidecarOptions.MaxQueuedCommands"/>) to
+    /// be flushed once the sidecar reconnects, instead of losing it.
+    /// </summary>
     private async Task SendAsync(object message, CancellationToken ct)
     {
-        var client = _controlClient
-            ?? throw new InvalidOperationException("Sidecar control channel is not connected right now.");
+        var client = _controlClient;
+        if (client is null)
+        {
+            if (!_outboundQueue.TryEnqueue(message))
+                throw new SidecarQueueFullException(
+                    $"Sidecar outbound queue is full (max={_options.MaxQueuedCommands}); command rejected.");
+            return;
+        }
+
+        await WriteMessageAsync(client, message, ct).ConfigureAwait(false);
+    }
+
+    private async Task WriteMessageAsync(TcpClient client, object message, CancellationToken ct)
+    {
         var json = JsonSerializer.Serialize(message);
         var bytes = Encoding.UTF8.GetBytes(json + "\n");
 
@@ -294,6 +353,77 @@ public sealed class SocketIoSidecarHost : IAsyncDisposable
         finally
         {
             _writeLock.Release();
+        }
+    }
+
+    /// <summary>Flushes queued commands in FIFO order once the control channel reconnects.</summary>
+    private async Task FlushQueueAsync(TcpClient client, CancellationToken ct)
+    {
+        while (_outboundQueue.TryPeek(out var message))
+        {
+            try
+            {
+                await WriteMessageAsync(client, message!, ct).ConfigureAwait(false);
+                _outboundQueue.TryDequeue(out _); // remove only after a successful send
+            }
+            catch (Exception ex)
+            {
+                _log($"[sidecar] queue flush interrupted, command left queued: {ex.Message}");
+                break; // leave remaining items for the next reconnect
+            }
+        }
+    }
+
+    /// <summary>
+    /// Called whenever a sidecar instance has just ended (crash or planned
+    /// stop) — tells the business layer every client it still thought was
+    /// connected is now gone, since the next sidecar instance starts with no
+    /// memory of them.
+    /// </summary>
+    private void FireSyntheticDisconnectsAndClear()
+    {
+        var reason = _stopRequested ? "sidecar_stopped" : "sidecar_restart";
+        foreach (var kvp in _knownClients)
+        {
+            ClientDisconnected?.Invoke(this, new ClientDisconnectedEventArgs
+            {
+                SocketId = kvp.Key,
+                Namespace = kvp.Value,
+                Reason = reason,
+            });
+        }
+        _knownClients.Clear();
+    }
+
+    private sealed class OutboundQueue
+    {
+        private readonly ConcurrentQueue<object> _items = new();
+        private readonly int _capacity;
+        private int _count;
+
+        public OutboundQueue(int capacity) => _capacity = capacity;
+
+        public bool TryEnqueue(object message)
+        {
+            if (Interlocked.Increment(ref _count) > _capacity)
+            {
+                Interlocked.Decrement(ref _count);
+                return false;
+            }
+            _items.Enqueue(message);
+            return true;
+        }
+
+        public bool TryPeek(out object? message) => _items.TryPeek(out message);
+
+        public bool TryDequeue(out object? message)
+        {
+            if (_items.TryDequeue(out message))
+            {
+                Interlocked.Decrement(ref _count);
+                return true;
+            }
+            return false;
         }
     }
 
@@ -339,6 +469,7 @@ public sealed class SocketIoSidecarHost : IAsyncDisposable
         _controlClient?.Dispose();
         _writeLock.Dispose();
         _lifetimeCts?.Dispose();
+        Win32JobObject.Close(_jobHandle);
     }
 }
 
@@ -348,4 +479,105 @@ internal static class NativeMethods
 
     [DllImport("libc", SetLastError = true)]
     public static extern int kill(int pid, int sig);
+}
+
+/// <summary>
+/// Minimal Win32 Job Object wrapper. A job created here is configured with
+/// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Windows kills every process still
+/// assigned to it the instant the job's last handle closes — which happens
+/// automatically when the owning process exits for any reason, including a
+/// crash or being force-closed, since the OS closes all of a process's
+/// handles on exit. This is what ties the node sidecar's lifetime to the
+/// .NET host's at the OS level, instead of relying on graceful shutdown code
+/// that an abnormal exit would never get to run.
+/// </summary>
+internal static class Win32JobObject
+{
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string? lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(
+        IntPtr hJob, int infoType, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    /// <summary>Creates a kill-on-close job object, or IntPtr.Zero if creation/configuration failed.</summary>
+    public static IntPtr CreateKillOnCloseJob()
+    {
+        var handle = CreateJobObject(IntPtr.Zero, null);
+        if (handle == IntPtr.Zero) return IntPtr.Zero;
+
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION
+            {
+                LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            },
+        };
+
+        var length = (uint)Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+        if (!SetInformationJobObject(handle, JobObjectExtendedLimitInformation, ref info, length))
+        {
+            CloseHandle(handle);
+            return IntPtr.Zero;
+        }
+
+        return handle;
+    }
+
+    public static bool TryAssign(IntPtr jobHandle, Process process)
+    {
+        if (jobHandle == IntPtr.Zero) return false;
+        try { return AssignProcessToJobObject(jobHandle, process.Handle); }
+        catch { return false; }
+    }
+
+    public static void Close(IntPtr jobHandle)
+    {
+        if (jobHandle != IntPtr.Zero) CloseHandle(jobHandle);
+    }
 }

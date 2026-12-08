@@ -83,7 +83,7 @@ module.exports = {
   IS_LOCAL_TARGET,
 
   // Fixed by SPEC BR-1 — not read from env on purpose.
-  CONNECTIONS: 100,
+  CONNECTIONS: 200,
 
   SEND_INTERVAL_MS: int('SEND_INTERVAL_MS', 200),
   DURATION_MINUTES: float('DURATION_MINUTES', 5),

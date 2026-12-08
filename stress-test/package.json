@@ -1,0 +1,13 @@
+{
+  "name": "sampleapp-stress-test",
+  "version": "1.0.0",
+  "description": "Standalone Node.js stress/stability test tool for SampleApp over the socket.io sidecar.",
+  "main": "src/index.js",
+  "private": true,
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "socket.io-client": "^4.8.0"
+  }
+}

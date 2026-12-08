@@ -1,0 +1,13 @@
+{
+  "name": "skyagent-socketio-sidecar",
+  "version": "1.0.0",
+  "description": "Socket.IO server sidecar (original socket.io npm engine) that bridges to a .NET Core host over a local NDJSON control channel.",
+  "main": "server.js",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "socket.io": "^4.8.0"
+  }
+}

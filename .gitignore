@@ -1,0 +1,23 @@
+# OS
+.DS_Store
+
+# .NET
+bin/
+obj/
+
+# Node
+node_modules/
+stress-test/output/
+stress-test/.env
+
+# Python
+__pycache__/
+*.pyc
+process-monitor/output/
+
+# IDE
+.idea/
+.vs/
+
+# Local archives (not source)
+*.zip
